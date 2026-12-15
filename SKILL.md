@@ -2,7 +2,7 @@
 name: wechat-whitelist-guardian
 slug: wechat-whitelist-guardian-jessewong208
 displayName: 公众号IP白名单助手
-version: 1.0.2
+version: 1.0.3
 license: MIT
 summary: 动态IP导致公众号报40164时，自动检测新IP、扫码登录开发者平台、填白名单并回读确认；需开启Agent操控浏览器，运行前先问电脑是否在身边，不在则配置聊天工具把二维码发到其他终端
 display_name: 公众号IP白名单助手
@@ -136,11 +136,18 @@ python <skill_dir>/scripts/ip_guard.py check --json --verbose
 **前提**：已完成首次配置 + dev_login 登录。
 
 ```bash
-export NODE_PATH="<skill_dir>/../node_modules"   # 或指向已装 playwright 的 node_modules
+# playwright 的 node_modules 位置因机器而异，先找到它再 export（见下方"找 playwright"）
+export NODE_PATH="<含 playwright 的 node_modules 绝对路径>"
 # 电脑在身边：加 --local，授权码显示在浏览器窗口，不推送不弹图
 node <skill_dir>/scripts/apply_whitelist.js <AppID> <新IP> <二维码输出路径.png> --local
 # 电脑不在身边：不加 --local，授权码按 notify_channel 推到远端屏幕
 ```
+
+**找 playwright 的 node_modules**（`<skill_dir>/../node_modules` 这个相对路径在多数机器上**不存在**，别照抄）：
+- WorkBuddy 自带：`~/.workbuddy/binaries/node/workspace/node_modules`（最常见，含 playwright + playwright-core）
+- 全局 npm：`npm root -g` 的输出目录
+- 找不到就用 `find ~ -maxdepth 6 -type d -name playwright 2>/dev/null` 定位，再取其父目录
+- 实在没有：`npm i playwright` 装到任意目录，把该目录的 node_modules 传给 `NODE_PATH`
 
 **必须用后台任务/保持进程存活的方式启动**——普通 `&` 启动会随 shell 退出，授权窗口失效导致扫码报「系统错误」。脚本自动：
 1. 进开发者平台控制台，定位「API IP白名单」，读旧 IP
@@ -181,6 +188,11 @@ python <skill_dir>/scripts/ip_guard.py check --notify <渠道>
 - **apply 的登录判断别用 `text=登录`**：页面上其他菜单也含"登录"二字会误判成 `need_login`。只认明确标志：URL 含 `/login`/`passport`、出现 `.login-qrcode-box` 或「请使用微信扫码登录」，且业务页 30 秒内没出现「API IP白名单」才算未登录/未加载。
 - **业务页加载要等足 30 秒**：微信开发者平台白名单数据异步加载，实测 6 秒出，慢时更久；等不到别急着判失败。
 - **dev_login 判断"已登录"不能只看二维码消失**：码过期也会消失。要确认业务页能看到「API IP白名单」或收到 `logged_in` 事件。
+- **推送回执必须读，不能丢**：脚本用 `stdio: ['ignore','pipe','pipe']` 捕获 notify.py 的 JSON 回执，看 `push_ok` / `push_detail`（apply 写进 result.json）。**远程推送失败时必须如实告诉用户**，不能因为本地弹窗兜底成功就假装推成功了——否则用户不在本机旁时会出现"码在哪？"的僵局。
+- **企微机器人权限会过期（errcode 850003）**：文字能发不代表图片能发，图片走独立的 `media upload` 链路。推送报 850003 时，去企微「工作台-智能机器人」重新授权机器人消息权限，然后用 `notify.py --image <码> --channel wecom` 单独验一次图片链路。
+- **notify.py 的顶层 `ok` 会被本地兜底掩盖**：远程失败但本地弹窗成功时 `ok` 会被改回 true。判断远程是否成功要看 `remote_ok` 字段或渠道自己的结果字段（如 `res.wecom.ok`），不要只看顶层 `ok`。
+- **NODE_PATH 别照抄相对路径**：`<skill_dir>/../node_modules` 在多数机器上不存在。WorkBuddy 常见位置是 `~/.workbuddy/binaries/node/workspace/node_modules`，找不到就 `find ~ -maxdepth 6 -type d -name playwright` 定位。
+- **dev_login 与 apply 共用 browser-profile，不能同时跑**：dev_login 要先正常结束让 profile 落盘再启动 apply，否则锁冲突或登录态读不到。
 
 ## 资源
 
