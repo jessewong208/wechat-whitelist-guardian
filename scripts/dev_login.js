@@ -56,27 +56,49 @@ function readConfig() {
   catch (e) { return {}; }
 }
 
+/** 从 notify.py 回执里提炼失败原因（含企微权限过期 850003 之类的错误码）。 */
+function summarizeFail(ch, res) {
+  try {
+    const r = res[ch] || {};
+    for (const s of (r.steps || [])) {
+      const r2 = s.result || {};
+      const blob = JSON.stringify(r2);
+      if (r2.ok === false || /850003|unauthorized|permission|expired/i.test(blob)) {
+        return `推送失败[${s.step}]: ${String(r2.error || blob).slice(0, 260)}`;
+      }
+    }
+    return '推送失败: ' + JSON.stringify(r).slice(0, 260);
+  } catch (e) { return '推送失败，回执解析异常'; }
+}
+
 /**
  * 二维码显示策略：
  * - LOCAL（电脑在身边）：什么都不做——浏览器窗口本身就显示着二维码，脚本已把它置前；
  *   既不弹图片查看器，也不推 IM，避免多此一举。
  * - 非 LOCAL（电脑不在身边）：按 config 渠道推送到远端屏幕；本地弹窗仅作兜底。
+ * 返回 { channel, pushOk, detail }：pushOk=false 表示远程推送失败（已本地弹窗兜底），
+ * 调用方必须把失败原因如实告诉用户，不能假装推送成功。
  */
 function pushLoginQr(file) {
-  if (LOCAL) return 'browser';  // 电脑在身边：直接用浏览器窗口里的二维码
+  if (LOCAL) return { channel: 'browser', pushOk: true, detail: '电脑在身边，直接扫浏览器窗口里的码' };
   const cfg = readConfig();
   const ch = cfg.notify_channel || 'local';
   showImageLocally(file);  // 兜底：先本地弹窗
-  if (ch === 'local' || ch === 'none') return ch;
+  if (ch === 'local' || ch === 'none') return { channel: ch, pushOk: true, detail: '本地弹窗' };
   try {
     const py = process.env.WL_PYTHON || 'python';
-    // --scene login 用登录专用文案，不带 --ip
-    execFileSync(py, [path.join(__dirname, 'notify.py'), '--image', file,
+    // --scene login 用登录专用文案，不带 --ip；捕获 stdout 拿明确回执（不要 stdio:ignore）
+    const out = execFileSync(py, [path.join(__dirname, 'notify.py'), '--image', file,
       '--scene', 'login', '--channel', ch],
-      { encoding: 'utf-8', timeout: 180000, stdio: 'ignore' });
-    return ch;
+      { encoding: 'utf-8', timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const res = JSON.parse(out);
+    // 注意：notify.py 在"远程失败但本地弹窗成功"时会把顶层 ok 改回 true，
+    // 所以必须看具体渠道的结果字段，不能只看顶层 ok
+    const chRes = res[ch];
+    const remoteOk = chRes ? chRes.ok !== false : res.ok !== false;
+    return { channel: ch, pushOk: remoteOk, detail: remoteOk ? '推送成功' : summarizeFail(ch, res) };
   } catch (e) {
-    return ch + '(推送失败,已本地弹窗)';
+    return { channel: ch, pushOk: false, detail: '推送异常: ' + String(e.message || e).slice(0, 300) };
   }
 }
 
@@ -115,10 +137,13 @@ function pushLoginQr(file) {
   await page.bringToFront().catch(()=>{});
   const pushed = pushLoginQr(OUT);
   console.log(JSON.stringify({ ok: true, qr_path: OUT, bytes: fs.statSync(OUT).size,
-    channel: pushed, local: LOCAL, chrome: exe,
+    channel: pushed.channel, push_ok: pushed.pushOk, push_detail: pushed.detail,
+    local: LOCAL, chrome: exe,
     note: LOCAL
       ? '电脑在身边：二维码已显示在浏览器窗口，请用手机微信摄像头直接扫屏幕上的码（相册识别无效）'
-      : '登录码已按配置渠道推送（本地弹窗兜底）。请用手机微信摄像头对着显示二维码的屏幕扫，相册识别无效' }));
+      : (pushed.pushOk
+          ? `登录码已成功推送到 ${pushed.channel}。请用手机微信摄像头对着显示二维码的那块屏幕扫，相册识别无效`
+          : `⚠️ 远程推送失败（${pushed.detail}），二维码仅在本地弹窗显示。若你不在本机旁，请先修复推送渠道再重试`) }));
 
   let done = false;
   const timer = setInterval(async () => {
