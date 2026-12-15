@@ -59,25 +59,46 @@ function readConfig() {
   catch (e) { return {}; }
 }
 
+/** 从 notify.py 回执里提炼失败原因（含企微权限过期 850003 之类的错误码）。 */
+function summarizeFail(ch, res) {
+  try {
+    const r = res[ch] || {};
+    for (const s of (r.steps || [])) {
+      const r2 = s.result || {};
+      const blob = JSON.stringify(r2);
+      if (r2.ok === false || /850003|unauthorized|permission|expired/i.test(blob)) {
+        return `推送失败[${s.step}]: ${String(r2.error || blob).slice(0, 260)}`;
+      }
+    }
+    return '推送失败: ' + JSON.stringify(r).slice(0, 260);
+  } catch (e) { return '推送失败，回执解析异常'; }
+}
+
 /**
  * 授权码显示策略：
  * - LOCAL（电脑在身边）：什么都不做——授权对话框就在浏览器页面里，脚本已把窗口置前；
  *   既不弹图片查看器，也不推 IM。
  * - 非 LOCAL（电脑不在身边）：按 config 渠道推送到远端屏幕；本地弹窗仅作兜底。
+ * 返回 { channel, pushOk, detail }：pushOk=false 必须如实写入 result.json，不能假装成功。
  */
 function pushAuthQr(file) {
-  if (LOCAL) return 'browser';
+  if (LOCAL) return { channel: 'browser', pushOk: true, detail: '电脑在身边，直接扫浏览器里的授权码' };
   const cfg = readConfig();
   const ch = cfg.notify_channel || 'local';
   showImageLocally(file);  // 兜底：先本地弹窗
-  if (ch === 'local' || ch === 'none') return ch;
+  if (ch === 'local' || ch === 'none') return { channel: ch, pushOk: true, detail: '本地弹窗' };
   try {
     const py = process.env.WL_PYTHON || 'python';
-    execFileSync(py, [path.join(__dirname, 'notify.py'), '--image', file, '--ip', NEW_IP, '--channel', ch],
-      { encoding: 'utf-8', timeout: 180000, stdio: 'ignore' });
-    return ch;
+    // 捕获 stdout 拿明确回执（不要 stdio:ignore，否则无法判断是否真推成功）
+    const out = execFileSync(py, [path.join(__dirname, 'notify.py'), '--image', file, '--ip', NEW_IP, '--channel', ch],
+      { encoding: 'utf-8', timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const res = JSON.parse(out);
+    // notify.py 在"远程失败但本地弹窗成功"时会把顶层 ok 改回 true，必须看渠道字段
+    const chRes = res[ch];
+    const remoteOk = chRes ? chRes.ok !== false : res.ok !== false;
+    return { channel: ch, pushOk: remoteOk, detail: remoteOk ? '推送成功' : summarizeFail(ch, res) };
   } catch (e) {
-    return ch + '(推送失败,已本地弹窗)';
+    return { channel: ch, pushOk: false, detail: '推送异常: ' + String(e.message || e).slice(0, 300) };
   }
 }
 
@@ -139,7 +160,13 @@ function pushAuthQr(file) {
     });
     if (b64) {
       fs.writeFileSync(OUT_PNG, Buffer.from(b64.split(',')[1], 'base64'));
-      pushAuthQr(OUT_PNG);
+      const pushed = pushAuthQr(OUT_PNG);
+      // 推送结果必须如实写进 result.json，远程失败时明确标出，避免"以为推成功了"
+      writeResult({ok:false, status:'waiting_scan', old_ip:oldIp, target_ip:NEW_IP,
+        auth_dialog:true, qr_channel: pushed.channel, push_ok: pushed.pushOk, push_detail: pushed.detail,
+        note: pushed.pushOk
+          ? '授权码已就绪，请用手机摄像头扫屏幕上的码'
+          : `⚠️ 远程推送失败（${pushed.detail}），授权码仅本地弹窗可见。若不在本机旁，请先修复渠道再重试`});
     } else {
       // 没存到图也不影响 LOCAL 模式——页面里本来就显示授权码
       if (!LOCAL) writeResult({ok:false, status:'no_qr_found', note:'授权弹窗未找到二维码图片'});
