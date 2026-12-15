@@ -167,7 +167,11 @@ def send_wecom(text: str, image: Path | None, chat_id: str) -> dict:
     results.append({"step": "text", "result": r1})
     ok = ok and bool(r1.get("ok"))
     if image and image.exists():
-        up = run_cli("wecom-cli", ["media", "upload", "--file-path", str(image), "--type", "image"])
+        # wecom-cli 上传只允许访问工作区/临时目录，先复制到临时目录再传（与飞书一致）
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir) / ("qrcode" + (image.suffix.lower() or ".gif"))
+            shutil.copy2(image, tmp)
+            up = run_cli("wecom-cli", ["media", "upload", "--file-path", str(tmp), "--type", "image"], cwd=tmpdir)
         results.append({"step": "upload", "result": up})
         media_id = up.get("media_id") or (up.get("data", {}) or {}).get("media_id")
         if media_id:
@@ -285,6 +289,25 @@ def send_dingtalk(text: str, image: Path | None, cfg: dict) -> dict:
     return send_dingtalk_webhook(text, image, cfg)
 
 
+def explain_failure(channel: str, res: dict) -> str:
+    """把渠道失败回执提炼成人话，直接指出可操作的修复方向。"""
+    blob = json.dumps(res, ensure_ascii=False)
+    hints = []
+    if "850003" in blob or "unauthorized" in blob.lower():
+        hints.append("企微机器人消息权限已过期(850003)：到企微「工作台-智能机器人」重新授权机器人消息权限；"
+                     "注意文字能发不代表图片能发，需单独验一次图片链路")
+    if "未填" in blob or "未授权" in blob or "不在 PATH" in blob:
+        hints.append("渠道未配置或未授权：检查 config.json 对应字段，并确认对应 CLI 已扫码授权")
+    if "media_id" in blob:
+        hints.append("图片上传失败：多为权限或文件路径问题，可先用 --no-image 验证文字链路是否正常")
+    # 找出具体失败的步骤
+    steps = res.get("steps") or []
+    bad = [f"{s.get('step')}: {json.dumps(s.get('result'), ensure_ascii=False)[:200]}"
+           for s in steps if isinstance(s, dict) and not (s.get("result") or {}).get("ok", False)]
+    detail = "; ".join(bad) if bad else blob[:300]
+    return f"[{channel}] " + (" ｜ ".join(hints) + " ｜ " if hints else "") + detail
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="推送 IP 变化/登录码与二维码（渠道可选）")
     parser.add_argument("--image")
@@ -318,11 +341,17 @@ def main() -> int:
         "dingtalk": lambda: send_dingtalk(text, image, cfg),
     }
     picked = list(senders) if channel == "all" else ([channel] if channel in senders else [])
+    remote_ok = True
     for name in picked:
         res = senders[name]()
         result[name] = res
         if not res.get("ok"):
             result["ok"] = False
+            remote_ok = False
+            # 提炼人话版失败原因（含企微 850003 权限过期等），方便调用方直接展示
+            result["fail_reason"] = explain_failure(name, res)
+    # 远程是否成功单独记录，不能被本地兜底掩盖——否则调用方会误以为推送成功了
+    result["remote_ok"] = remote_ok
     # local 或 all：始终本地弹窗兜底（也是个人微信扫码的等价方式）
     if channel == "local" or channel == "all" or not result["ok"]:
         result["local"] = show_image_locally(image)
